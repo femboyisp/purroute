@@ -5,6 +5,7 @@ use crossterm::{
     terminal::{Clear, ClearType},
     QueueableCommand,
 };
+use deadpool_postgres::Pool;
 use std::{
     collections::VecDeque,
     io::{stdout, Result, Stdout, Write},
@@ -16,7 +17,6 @@ use tokio::{
     sync::broadcast,
     time::{interval, Duration, MissedTickBehavior},
 };
-use tokio_postgres::Client;
 
 use crate::config::RouterConfig;
 use crate::stats::{GlobalStats, GlobalStatsSnapshot};
@@ -42,23 +42,19 @@ pub struct StatsDisplay {
     update_interval: Duration,
     logs: Arc<Mutex<VecDeque<LogEntry>>>,
     log_rx: broadcast::Receiver<(String, LogLevel)>,
-    /// PostgreSQL client for periodic stat flushes. `None` in database-less
+    /// PostgreSQL pool for periodic stat flushes. `None` in database-less
     /// (single-user) mode, in which case stats stay in memory.
-    db_client: Option<Arc<Client>>,
+    db_pool: Option<Pool>,
 }
 
 impl StatsDisplay {
-    pub fn new(
-        stats: Arc<GlobalStats>,
-        update_interval: Duration,
-        db_client: Option<Arc<Client>>,
-    ) -> Self {
+    pub fn new(stats: Arc<GlobalStats>, update_interval: Duration, db_pool: Option<Pool>) -> Self {
         Self {
             stats: stats.clone(),
             update_interval,
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
             log_rx: stats.get_log_rx(),
-            db_client,
+            db_pool,
         }
     }
 
@@ -322,9 +318,13 @@ impl StatsDisplay {
 
     async fn record_stats_in_db(&self, stats: &GlobalStatsSnapshot) -> Result<()> {
         // No database in single-user mode — stats simply stay in memory.
-        let Some(db_client) = &self.db_client else {
+        let Some(db_pool) = &self.db_pool else {
             return Ok(());
         };
+        let db_client = db_pool
+            .get()
+            .await
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
         let query = "
             UPDATE public.global
             SET

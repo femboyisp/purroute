@@ -17,7 +17,6 @@
 use std::net::IpAddr;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
 
 use async_trait::async_trait;
 use catmac::AuthKind;
@@ -25,6 +24,7 @@ use catmac::AuthKind;
 #[cfg(test)]
 use catmac::SCOPE_ANY;
 use chrono::{DateTime, Utc};
+use deadpool_postgres::Pool;
 use ipnet::IpNet;
 use tokio_postgres::Client;
 
@@ -79,14 +79,14 @@ pub trait AuthBackend: Send + Sync {
 /// Postgres-backed [`AuthBackend`] over a generic `accounts` / `user_stats`
 /// schema. This is the default and what the standalone router ships with.
 pub struct PostgresAuthBackend {
-    client: Arc<Client>,
+    pool: Pool,
     auth_grace_secs: u64,
 }
 
 impl PostgresAuthBackend {
-    pub fn new(client: Arc<Client>, auth_grace_secs: u64) -> Self {
+    pub fn new(pool: Pool, auth_grace_secs: u64) -> Self {
         Self {
-            client,
+            pool,
             auth_grace_secs,
         }
     }
@@ -213,8 +213,12 @@ impl AuthBackend for PostgresAuthBackend {
         secret: &str,
         scope: &str,
     ) -> Result<Option<Account>, AuthError> {
-        let row = self
-            .client
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| AuthError::Backend(e.to_string()))?;
+        let row = client
             .query_opt(
                 "SELECT account, bandwidth_limit, default_selection, paw_key, paw_key_prev, \
                  rotated_at, auth_kind, password FROM public.accounts WHERE username = $1",
@@ -262,8 +266,12 @@ impl AuthBackend for PostgresAuthBackend {
 
     async fn authenticate_by_ip(&self, peer: IpAddr) -> Result<Option<Account>, AuthError> {
         let peer = peer.to_string();
-        let row = self
-            .client
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| AuthError::Backend(e.to_string()))?;
+        let row = client
             .query_opt(
                 "SELECT a.account, a.bandwidth_limit, a.default_selection \
                  FROM public.account_ips i JOIN public.accounts a ON a.account = i.account \
@@ -302,8 +310,12 @@ impl AuthBackend for PostgresAuthBackend {
         // unlimited and must never be turned into 0. `RETURNING` gives the new
         // remaining balance so the caller can stop a connection mid-stream;
         // unlimited / unknown accounts return no row -> `None` (nothing to cap).
-        let row = self
-            .client
+        let client = self
+            .pool
+            .get()
+            .await
+            .map_err(|e| AuthError::Backend(e.to_string()))?;
+        let row = client
             .query_opt(
                 "WITH s AS ( \
                      UPDATE public.user_stats \

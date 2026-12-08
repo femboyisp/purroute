@@ -10,11 +10,12 @@
 
 use std::sync::Arc;
 
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::time::Duration;
-use tokio_postgres::{Client, Config as PgConfig, NoTls};
+use tokio_postgres::{Config as PgConfig, NoTls};
 
 mod auth;
 mod config;
@@ -47,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Pick the account backend. With a `[database]` section we use PostgreSQL;
     // otherwise we run database-less from inline `[[user]]` blocks.
     let auth_enabled = router_config.auth.unwrap_or(false);
-    let (auth_backend, db_client): (Arc<dyn AuthBackend>, Option<Arc<Client>>) =
+    let (auth_backend, db_pool): (Arc<dyn AuthBackend>, Option<Pool>) =
         if let Some(db_config) = config.database {
             let mut builder = PgConfig::new();
             builder
@@ -57,24 +58,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .dbname(&db_config.dbname)
                 .password(db_config.password.as_deref().unwrap_or(""));
 
-            let (client, connection) = builder.connect(NoTls).await?;
-            let client = Arc::new(client);
-            tokio::spawn(async move {
-                if let Err(e) = connection.await {
-                    eprintln!("Database connection error: {e}");
-                }
-            });
+            let mgr_config = ManagerConfig {
+                recycling_method: RecyclingMethod::Fast,
+            };
+            let mgr = Manager::from_config(builder, NoTls, mgr_config);
+            let pool = Pool::builder(mgr).max_size(16).build()?;
 
+            let client = pool.get().await?;
             PostgresAuthBackend::initialize_schema(&client).await?;
             if let Err(e) = global_stats.load_from_db(&client).await {
                 eprintln!("Failed to load stats from database: {e}");
             }
+            drop(client);
 
             let backend = Arc::new(PostgresAuthBackend::new(
-                Arc::clone(&client),
+                pool.clone(),
                 router_config.auth_grace_secs,
             ));
-            (backend, Some(client))
+            (backend, Some(pool))
         } else {
             if auth_enabled && config.user.is_empty() {
                 return Err(
@@ -89,7 +90,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let stats_display = Arc::new(StatsDisplay::new(
         Arc::clone(&global_stats),
         Duration::from_secs(2),
-        db_client.clone(),
+        db_pool.clone(),
     ));
 
     let router_config_clone = router_config.clone();
@@ -107,12 +108,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // When a database is configured, do an initial upstream load and then
     // spawn a background task that periodically refreshes them.
-    if let Some(client) = db_client.clone() {
+    if let Some(pool) = db_pool.clone() {
         let server_for_refresh = Arc::clone(&server);
         let static_upstreams = static_proxies.clone();
         // Initial load: apply dynamic upstreams immediately at startup.
-        if let Ok(dynamic) = crate::upstreams::load_dynamic_upstreams(&client).await {
-            server_for_refresh.replace_upstreams(&static_upstreams, dynamic);
+        if let Ok(client) = pool.get().await {
+            if let Ok(dynamic) = crate::upstreams::load_dynamic_upstreams(&client).await {
+                server_for_refresh.replace_upstreams(&static_upstreams, dynamic);
+            }
         }
         let interval = router_config.upstream_refresh_secs.unwrap_or(30);
         tokio::spawn(async move {
@@ -120,10 +123,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                match crate::upstreams::load_dynamic_upstreams(&client).await {
-                    Ok(dynamic) => {
-                        server_for_refresh.replace_upstreams(&static_upstreams, dynamic);
-                    }
+                match pool.get().await {
+                    Ok(client) => match crate::upstreams::load_dynamic_upstreams(&client).await {
+                        Ok(dynamic) => {
+                            server_for_refresh.replace_upstreams(&static_upstreams, dynamic);
+                        }
+                        Err(e) => eprintln!("upstream refresh failed: {e}"),
+                    },
                     Err(e) => eprintln!("upstream refresh failed: {e}"),
                 }
             }
@@ -144,7 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let display = StatsDisplay::new(
             Arc::clone(&global_stats),
             Duration::from_secs(2),
-            db_client.clone(),
+            db_pool.clone(),
         );
         async move {
             if let Err(e) = display.run(Arc::new(router_config_clone)).await {
